@@ -1,0 +1,7 @@
+*.o
+start
+proc
+test_ipc
+test_chan
+test_checksum
+test_fork
