@@ -13,6 +13,10 @@
 // Initializing the two semaphores of a buffer
 int init_buffer(MessageBuffer *buffer) {
 
+    // atomic_init() initializes the flag to 0, meaning shutdown has not been requested
+    // we use atomic_init() rather than ordinary assignment because this is an atomic variable
+    atomic_init(&buffer->shutdown, 0);
+
     if (sem_init(&buffer->empty, 1, 1) == -1) {
         perror("sem_init empty");
         return -1;
@@ -165,6 +169,21 @@ int main(int argc, char *argv[]) {
 
     printf("All buffers initialized successfully!\n");
 
+    // Initialize the semaphore that counts completed applications
+    // The initial value is 0 because neither P1 nor P2 has finished yet.
+    if (sem_init(&shared->applications_done, 1, 0) == -1) {
+        perror("sem_init applications_done");
+
+        for (int i = 0; i < 8; i++) {
+            sem_destroy(&buffers[i]->empty);
+            sem_destroy(&buffers[i]->full);
+        }
+
+        shmdt(shared);
+        shmctl(shmid, IPC_RMID, NULL);
+        return 1;
+    }
+
     // Create the three child processes
     pid_t pids[3];
 
@@ -209,11 +228,19 @@ int main(int argc, char *argv[]) {
         waitpid(pids[i], NULL, 0);
     }
 
+    // Wait until both P1 and P2 have finished
+    // Twice because each application will call sem_post() once when it finishes.
+    // The parent needs to receive both signals.
+    sem_wait(&shared->applications_done);
+    sem_wait(&shared->applications_done);
+
     // Destroy the semaphores
     for (int i = 0; i < 8; i++) {
         sem_destroy(&buffers[i]->empty);
         sem_destroy(&buffers[i]->full);
     }
+
+    sem_destroy(&shared->applications_done);
 
     // Detach parent's shared-memory attachment
     shmdt(shared);

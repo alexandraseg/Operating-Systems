@@ -118,7 +118,18 @@ void *enc1_send(void *arg) {
         if (receive_message(&shared->p1_to_enc1,
                             original_message,
                             sizeof(original_message)) == -1) {
-            continue; // if there is an error, skill the rest of the current loop iteration and start the next one
+            // receive_message() returns -1 when shutdown has started or due to a semaphore or buffer error
+            break; 
+        }
+
+        // TERM is a control message, so don't calculate a checksum.
+        if (strcmp(original_message, "TERM") == 0) {
+
+            if (send_message(&shared->enc1_to_chan, "TERM") == -1) {
+                break;
+            }
+
+            break;
         }
 
         // Calculate and append the checksum
@@ -156,7 +167,11 @@ void *enc1_receive(void *arg) {
 
         // Check for termination
         if (strcmp(received_message, "TERM") == 0) {
-            send_message(&shared->enc1_to_p1, "TERM");
+
+            if (send_message(&shared->enc1_to_p1, "TERM") == -1) {
+                break;
+            }
+
             break;
         }
 
@@ -164,7 +179,10 @@ void *enc1_receive(void *arg) {
         if (strcmp(received_message, "ACK") == 0 ||
             strcmp(received_message, "NACK") == 0) {
 
-            send_message(&shared->enc1_to_p1, received_message);
+            if (send_message(&shared->enc1_to_p1,
+                            received_message) == -1) {
+                break;
+            }
         }
 
         // Otherwise, this is an incoming data message
@@ -237,6 +255,16 @@ void *enc2_send(void *arg) {
             break;
         }
 
+        // TERM is a control message, so do not calculate a checksum.
+        if (strcmp(original_message, "TERM") == 0) {
+
+            if (send_message(&shared->enc2_to_chan, "TERM") == -1) {
+                break;
+            }
+
+            break;
+        }
+
         // Calculate and append the checksum
         append_checksum(original_message, encoded_message,
                         sizeof(encoded_message));
@@ -272,7 +300,11 @@ void *enc2_receive(void *arg) {
 
         // Check for termination
         if (strcmp(received_message, "TERM") == 0) {
-            send_message(&shared->enc2_to_p2, "TERM");
+
+            if (send_message(&shared->enc2_to_p2, "TERM") == -1) {
+                break;
+            }
+
             break;
         }
 
@@ -280,7 +312,10 @@ void *enc2_receive(void *arg) {
         if (strcmp(received_message, "ACK") == 0 ||
             strcmp(received_message, "NACK") == 0) {
 
-            send_message(&shared->enc2_to_p2, received_message);
+            if (send_message(&shared->enc2_to_p2,
+                             received_message) == -1) {
+                break;
+            }
         }
 
         // Otherwise, this is an incoming data message
@@ -290,10 +325,15 @@ void *enc2_receive(void *arg) {
                                 sizeof(original_message))) {
 
                 // Deliver the original message to P2
-                send_message(&shared->enc2_to_p2, original_message);
+                if (send_message(&shared->enc2_to_p2,
+                                 original_message) == -1) {
+                    break;
+                }
 
                 // Inform the sender that the message was received correctly
-                send_message(&shared->enc2_to_chan, "ACK");
+                if (send_message(&shared->enc2_to_chan, "ACK") == -1) {
+                    break;
+                }
 
                 printf("ENC2: Message verified successfully.\n");
             }
@@ -301,7 +341,9 @@ void *enc2_receive(void *arg) {
             else {
 
                 // Discard the corrupted message and request retransmission
-                send_message(&shared->enc2_to_chan, "NACK");
+                if (send_message(&shared->enc2_to_chan, "NACK") == -1) {
+                    break;
+                }
 
                 printf("ENC2: Message corrupted. Checksum mismatch.\n");
             }

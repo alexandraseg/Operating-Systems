@@ -1,8 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/ipc.h>
-#include <sys/shm.h>
-#include <unistd.h>
+#include <stdio.h> // printf, perror, fgets
+#include <stdlib.h> // exit, atoi
+#include <sys/ipc.h> // key_t, ftok
+#include <sys/shm.h> // shmget, shmat, shmdt
+#include <unistd.h> // POSIX functions, e.g. getpid()
 #include <pthread.h>
 
 #include "proc.h" // defines proc_run() and includes ipc.h
@@ -13,38 +13,61 @@ typedef struct {
     int process_number; // tells the threads whether they belong to P1 or P2
     sem_t response_sem; // allows the outgoing thread to wait until and ACK/NACK arrives
     char response[10]; // stores the response received by the incoming thread
+    pthread_t send_thread; // to handle termination: pthread_cancel(context->send_thread);
 } ProcContext;
 
+// POSIX deferred cancellation is enabled by default for new threads.
+// Both fgets() and sem_wait() are cancellation points.
+// That means:
+// If the thread is waiting in fgets(), cancellation can terminate it.
+// If it is waiting for an ACK/NACK using sem_wait(), cancellation can terminate it.
+// If it is processing a message, cancellation is deferred until it reaches a cancellation point.
 
+
+// The outgoing thread
+// void * as the return type, required by the POSIX thread function interface
 void *proc_send(void *arg) {
 
-    ProcContext *context = (ProcContext *)arg;
+    ProcContext *context = (ProcContext *)arg; // Casting the generic void* back to ProcContext *
 
     MessageBuffer *outgoing_buffer;
 
     // Select the correct outgoing buffer
     if (context->process_number == 1) {
-        outgoing_buffer = &context->shared->p1_to_enc1;
+        outgoing_buffer = &context->shared->p1_to_enc1; // assigning the address
     } else {
         outgoing_buffer = &context->shared->p2_to_enc2;
     }
 
     char message[MAX_MESSAGE_SIZE];
 
+    // Infinite loop, the outgoing thread must continuously accept new msges
     while (1) {
 
         printf("P%d - Enter message (TERM to quit): ",
                context->process_number);
-        fflush(stdout);
+        // fflush(stdout) because standard output is sometimes buffered, this means
+        // that output isn't necessarily displayed immediately; it can temporarily remain
+        // in memory (in an output buffer)
+        // we want the prompt to appear immediately, even before the user enters anything
+        // (when output is connected to a terminal, a newline normally causes buffered 
+        // output to be flushed)
+        // Our prompt doesn't end with \n because we want the user to type on the same line
+        // We therefore call:
+        fflush(stdout); 
 
+        // fgets reads a line from standard input | message: destination array, 
+        // stdin: standard input, normally the keyboard
         if (fgets(message, sizeof(message), stdin) == NULL) {
             break;
         }
 
-        // Remove the newline character
+        // Remove the newline character (\n): strcspn finds the position
+        // of the first newline and we replace it with the string terminator \0
         message[strcspn(message, "\n")] = '\0';
 
         // Send TERM without checksum or retransmission
+        // strcmp compares two strings, it returns zero if they are identical
         if (strcmp(message, "TERM") == 0) {
             send_message(outgoing_buffer, "TERM");
             break;
@@ -118,8 +141,20 @@ void *proc_receive(void *arg) {
 
         // Check for termination
         if (strcmp(message, "TERM") == 0) {
+
             printf("P%d: Received TERM. Terminating.\n",
-                   context->process_number);
+                context->process_number);
+
+            // Initiate shutdown across all shared message buffers.
+            // This sets all 8 shutdown flags to 1
+            // and wakes threads blocked on the msg-buffer semaphores
+            shutdown_all(context->shared);
+
+            // Interrupt the outgoing thread if it is blocked
+            // waiting for keyboard input or an ACK/NACK.
+            pthread_cancel(context->send_thread);
+
+
             break;
         }
 
@@ -144,7 +179,7 @@ void *proc_receive(void *arg) {
 }
 
 
-// Attach P1 or P2 to the shared memory created by start
+// Attach P1 or P2 to the shared memory created by main
 void proc_run(int process_number) {
 
     key_t key; // IPC key, an identifier used to locate an IPC resource. Will be assigned value using ftok()
@@ -201,6 +236,7 @@ void proc_run(int process_number) {
     ProcContext context;
     context.shared = shared;
     context.process_number = process_number;
+    context.response[0] = '\0';
 
     // Initialize a semaphore shared only between this process's threads
     // sem_init(sem_t *sem, int pshared, unsigned int value);
@@ -220,18 +256,46 @@ void proc_run(int process_number) {
         exit(1);
     }
 
-    pthread_t send_thread;
     pthread_t receive_thread;
 
-    // Create the outgoing thread
-    pthread_create(&send_thread, NULL, proc_send, &context);
+    // Create the outgoing thread.
+    // Its ID is stored in context so proc_receive() can cancel it.
+    int result = pthread_create(&context.send_thread, NULL,
+                                proc_send, &context);
 
-    // Create the incoming thread
-    pthread_create(&receive_thread, NULL, proc_receive, &context);
+    if (result != 0) {
+        fprintf(stderr, "Cannot create sending thread: %s\n",
+                strerror(result));
 
-    // Wait for both threads to finish
-    pthread_join(send_thread, NULL);
+        sem_destroy(&context.response_sem);
+        shmdt(shared);
+        return;
+    }
+
+    // Create the incoming thread.
+    result = pthread_create(&receive_thread, NULL,
+                            proc_receive, &context);
+
+    if (result != 0) {
+        fprintf(stderr, "Cannot create receiving thread: %s\n",
+                strerror(result));
+
+        pthread_cancel(context.send_thread);
+        pthread_join(context.send_thread, NULL);
+
+        sem_destroy(&context.response_sem);
+        shmdt(shared);
+        return;
+    }
+
+    // Wait for both threads to finish.
+    pthread_join(context.send_thread, NULL);
     pthread_join(receive_thread, NULL);
+
+    // Notify the parent that this application has finished
+    // This ensures that P1 or P2 signals completion 
+    // only after both of its threads have terminated.
+    sem_post(&shared->applications_done);
 
     // Clean up
     sem_destroy(&context.response_sem);

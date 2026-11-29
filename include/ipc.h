@@ -13,7 +13,7 @@
 #include <sys/shm.h> // System V shared memory functions
 
 #include <semaphore.h> // provides the POSIX semaphore interface
-
+#include <stdatomic.h>
 // #include <pthread.h> // creating and managing threads, pthread_create, pthread_join
 // #include <sys/wait.h> // waiting for child processes (wait,(), waitpid())
 
@@ -26,6 +26,11 @@ typedef struct {
     sem_t empty; // initial value: 1 - buffer is available
     sem_t full; // initial value: 0 - no message is available
 
+    // atomic provides safe concurrent access to that integer
+    // the atomic operations are indivisible and properly synchronized according
+    // to the selected memory ordering.
+    // Each of the eight buffers now has its own shutdown flag.
+    _Atomic int shutdown;
     char message[MAX_MESSAGE_SIZE];
 
 } MessageBuffer;
@@ -53,12 +58,16 @@ typedef struct {
     double probability;
     int max_attempts;
 
+    sem_t applications_done;  // Counts how many application processes have finished
+
 } SharedData;
 
 int send_message(MessageBuffer *buffer, const char *message);
 
 int receive_message(MessageBuffer *buffer, char *message,
                     size_t message_size);
+
+void shutdown_all(SharedData *shared);
 
 #endif
 
